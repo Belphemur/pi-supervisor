@@ -392,7 +392,15 @@ func watchFooter(ev map[string]any) {
 		fmt.Printf("Idle — %s before the next round, no action needed.\n", info)
 		fmt.Printf("Re-arm: pi-supervisor watch %s   (background+notify=true)\n", name)
 	case "done":
-		fmt.Printf("THE RUN IS OVER — %s reached its marker.\n", name)
+		// ADR-0027 decision 3: name the ACTUAL completion reason. The daemon
+		// distinguishes it on the event info (marker detected in the transcript
+		// vs a complete final report, ADR-0020); claiming "reached its marker"
+		// unconditionally lied for every report-driven close.
+		if strings.Contains(info, "final report") {
+			fmt.Printf("THE RUN IS OVER — %s closed on its final report (ADR-0020).\n", name)
+		} else {
+			fmt.Printf("THE RUN IS OVER — %s reached its marker.\n", name)
+		}
 		fmt.Printf("LLM: confirm deliverables — `git -C %s diff --stat` and the final report.\n", wt)
 		fmt.Println("No re-arm: the job will not emit further events.")
 	case "fatal":

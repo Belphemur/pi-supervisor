@@ -16,6 +16,12 @@ Behavior is selected by the prompt text so one script covers every case:
   TEST_FRAMELOG    -> keep the turn open and quiet (steer tests need a round
                       that stays live while frames arrive)
 
+Any prompt may carry a WRITE_REPORT=<path> token: the fake writes a clean
+final report there AS THE AGENT WOULD, during the round (before the branch's
+own behaviour, so it also applies to TEST_HANG). Tests that need the report
+to close the job must let the pseudo-agent write it during the round — a
+report pre-created before Start is stale by construction (ADR-0027).
+
 Every frame that arrives is appended to $FAKE_PI_FRAME_LOG (JSONL) when that
 is set, so a test can assert what actually reached pi's stdin.
 Anything else: TEST_STREAM.
@@ -133,7 +139,20 @@ def agent_settled():
     out({"type": "agent_settled"})
 
 
+def write_report_from_prompt(prompt):
+    """Write a clean final report to WRITE_REPORT=<path> during the round."""
+    for tok in prompt.split():
+        if tok.startswith("WRITE_REPORT="):
+            path = tok.split("=", 1)[1]
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write("# Report\n\nAll gates green.\n")
+
+
 def emit(prompt):
+    write_report_from_prompt(prompt)
     if "TEST_FRAMELOG" in prompt:
         # Deliberately silent and never agent_end: the round stays live so a
         # steer can be delivered into it.

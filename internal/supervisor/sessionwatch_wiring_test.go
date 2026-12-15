@@ -45,10 +45,9 @@ func TestFreshLaunchAdoptsSessionViaWatcher(t *testing.T) {
 	dir := t.TempDir()
 	brief := filepath.Join(dir, "brief.md")
 	report := filepath.Join(dir, "final.md")
-	if err := os.WriteFile(brief, []byte("TEST_MKSESSION"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(report, []byte("r"), 0o644); err != nil {
+	// ADR-0027: the report is written DURING the round by the pseudo-agent;
+	// a pre-Start file would be stale and could not close the job.
+	if err := os.WriteFile(brief, []byte("TEST_MKSESSION WRITE_REPORT="+report), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	j := job.Job{

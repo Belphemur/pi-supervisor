@@ -1,6 +1,6 @@
 ---
 name: pi-supervisor
-version: 1.12.0
+version: 1.13.0
 author: Antoine Aflalo (Belphemur), Hermes Agent
 license: MIT
 platforms: [linux]
@@ -188,14 +188,23 @@ systemd (Type=notify, WatchdogSec=120)
   later round RESUMEs `--session <path>`. Never re-LAUNCH (forks the session).
 - **Instant-exit strikes:** rc≠0 && <60s && runlog <4KB ⇒ strike; 3 strikes ⇒
   job `fatal` (context wall / model refusal — needs operator action).
-- **Completion (ADR-0020, supersedes ADR-0011's conjunction):** the fully
-  written final report closes the job `done` — exists, does not declare
-  itself incomplete, mtime not before the run's `StartedAt`. The marker
-  (assistant TEXT blocks, streamed live and sticky — never the truncated run
-  log) is the completion INTENT: seen on any surface without a report, the
-  daemon steers the agent to write the report (`report_requested` event,
-  `report_steers` in status), asks TWICE, then closes `fatal` naming the
-  missing artifact. A round-cap fatal names the marker's non-text surfaces
+- **Completion (ADR-0020, tightened by ADR-0027; supersedes ADR-0011's
+  conjunction):** the fully written final report closes the job `done` only
+  when ALL of these hold — it exists, it does not declare itself incomplete,
+  it was written DURING THIS RUN (`mtime >= StartedAt`, no slack: a report
+  pre-created before `Start` is stale by construction and never counts), and
+  the round that ended returned `rc 0`. A round that ended `rc != 0`
+  (TIMEOUT or stdout closed without `agent_settled`) is ABORTED: it never
+  closes `done` — neither marker-driven nor report-driven — and does not arm
+  a report ask; the loop backs off and resumes the same session. `status`
+  `last_rc` tells you how the last round ended. The marker (assistant TEXT
+  blocks, streamed live and sticky — never the truncated run log) is the
+  completion INTENT: seen on any surface without a report, the daemon steers
+  the agent to write the report (`report_requested` event, `report_steers` in
+  status), asks TWICE, then closes `fatal` naming the missing artifact. The
+  `done` event names the actual reason (marker detected vs report complete),
+  and `status marker_found` reflects transcript marker evidence only — never
+  "the job is done". A round-cap fatal names the marker's non-text surfaces
   (thinking blocks, toolCall args) when they exist, so "without marker" is
   reserved for markers that are genuinely nowhere. Only assistant **text
   blocks** count toward done: DCP compression summaries, the user brief,
@@ -367,7 +376,8 @@ Behavior:
 | Symptom | Meaning / action |
 |---|---|
 | job ends `fatal` with "round cap reached without marker" but the work is visibly finished and a PR exists | **pre-ADR-0020 diagnosis.** On an ADR-0020 daemon the fatal names the marker's non-text surfaces (thinking blocks, toolCall args) when they exist, and a report-complete run closes done at the boundary — upgrade. Verify on the old daemon with the `pi-supervisor-forensics` marker-surface classifier before touching code |
-| `status` shows `marker_found: true` but the job is not `done` | the marker was seen but `final_report` does not exist yet. ADR-0020: the daemon asks twice (`report_requested` events, `report_steers` in status) and then fatals — check `report_steers`; if it is still 0 with rounds lasting seconds, the steer window is too short (known design limit for sub-second rounds; real rounds are minutes) |
+| `status` shows `marker_found: true` but the job is not `done` | the transcript latch saw the marker, but no report qualifies for completion: it is missing, declares itself incomplete, or was not written during THIS run. ADR-0020: the daemon asks twice (`report_requested` events, `report_steers` in status) and then fatals — check `report_steers`; if it is still 0 with rounds lasting seconds, the steer window is too short (known design limit for sub-second rounds; real rounds are minutes). Also check `last_rc`: a round that ended non-zero (TIMEOUT) cannot close `done` at all (ADR-0027) |
+| a final report written BEFORE `start` (pre-seeded placeholder, or the report of a previous run) no longer closes the job | ADR-0027 removed `reportReady`'s one-minute mtime slack: the report is completion evidence only if `mtime >= StartedAt`. Pre-seeding the deliverable does not work — the agent must write it during the run; `restart --fresh` quarantines the old report for exactly this reason. If a finished run's report exists but predates the run you started, let the job run a clean round (or start it with a pre-populated `StartedAt`/recovery flow) instead of hand-writing the report and expecting `done` |
 | job state `fatal`, diag "3 consecutive instant exits" | TWO causes — discriminate by `session_bytes` BEFORE acting. (a) **Context wall**: resumed rounds append nothing (`session_bytes` frozen across rounds); the model call errors instantly → `pi-supervisor restart <job> --fresh`. (b) **Per-call abort**: earlier rounds grew the session, then ONE long foreground command (~8 min: a firmware build, a long suite) is killed mid-run — session tail shows a `Command aborted` toolResult with `stopReason:error` and zero token usage, and the retry loop burns the 3 strikes. `--fresh` alone repeats it; fix the BRIEF's call discipline first (see the long-command pitfall below), then restart fresh |
 | `status` says fatal but the armed watch never reported it | the watch was a one-shot (no `-t`): it exits after its FIRST event (`round_done`/`backoff`) and must be re-armed — the fatal after that had no listener. Arm `watch -t` (background+notify). If the stream was live across a daemon restart, the client now reconnects and the missed terminal arrives as the precheck (ADR-0015); only a connection that never answered fails at once. |
 | the arm looked correct (`-t`, background+notify) but the terminal event still reached nobody | **First: if the session has the pi-supervisor plugin tools, arm with `pi_watch(job=…)` (ADR-0022) — the flags are set in code and the arm is verified, so this failure class cannot occur.** Otherwise the arm went out SILENT because the tool call lost its parameters: the arming model can OMIT trailing optional params (`notify`, even `background`) while the arguments JSON stays valid (`finish=tool_calls`) — flash-tier models under reasoning load, proven 2026-10-12 by direct OpenRouter repro (0 reasoning tokens → 3/3 params; 117+ → 2/3). The executor applies defaults, so the run is background-silent or foreground. VERIFY every arm: the tool result must say "Background process started" AND `~/.hermes/logs/process-results/<proc>.json` must record `notify_on_complete: true` and the `persist_on_release` flag — if not, re-arm with minimal reasoning (or switch model) before walking away. A foregrounded arm dies at the 600s cap mid-wait. |
@@ -506,8 +516,9 @@ plus a machine-readable `reason` from a closed enum.
 
 **Campaign lifecycle, end to end:**
 
-1. **Build phase** — ordinary job rounds until the marker AND final report
-   land in the session transcript (ADR-0011). The gate scrapes `pr_url`.
+1. **Build phase** — ordinary job rounds until a CLEAN round (`rc 0`, ADR-0026/0027)
+   leaves a final report written during this run (ADR-0020/0027; the marker is
+   the completion intent, not the signal). The gate scrapes `pr_url`.
 2. **Trigger** — either the gate's auto path (`auto_review` on the job +
    open PR: CodeRabbit comment → warmup → thread check → `done → reviewing`)
    or the manual path: `review <job> --pr N`, which **arms and starts in one

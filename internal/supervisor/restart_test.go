@@ -15,6 +15,15 @@ import (
 // session_path, and reset the round counter — in that order, with the
 // transcript bytes preserved.
 func TestRestartQuarantinesAndClearsState(t *testing.T) {
+	// Restart ends in job.Save(adopted), so this test MUST run under a temp
+	// HOME. Without testEnv it wrote ~/.pi/supervisor/jobs/t.json into the
+	// REAL jobs dir, and `pi-supervisor reload` then refused EVERY job ("bad
+	// job t.json: ... brief is empty"). Pin the isolation so a future edit
+	// cannot drop it silently.
+	home := testEnv(t)
+	if !strings.HasPrefix(job.JobsDir(), home) {
+		t.Fatalf("job dirs are not isolated: job.JobsDir()=%q is outside the temp HOME %q", job.JobsDir(), home)
+	}
 	dir := t.TempDir()
 	// A transcript with real content, so byte preservation is checkable.
 	sess := filepath.Join(dir, "sess-abc.jsonl")
@@ -79,6 +88,11 @@ func TestRestartQuarantinesAndClearsState(t *testing.T) {
 // quarantined: with session_path cleared, FindSession sees nothing in the
 // live dir (the transcript is a subdirectory away) and reports no session.
 func TestRestartFreshDoesNotReAdoptQuarantined(t *testing.T) {
+	// Same isolation requirement: Restart persists the def (job.Save).
+	home := testEnv(t)
+	if !strings.HasPrefix(job.JobsDir(), home) {
+		t.Fatalf("job dirs are not isolated: job.JobsDir()=%q is outside the temp HOME %q", job.JobsDir(), home)
+	}
 	dir := t.TempDir()
 	sess := filepath.Join(dir, "sess-old.jsonl")
 	if err := os.WriteFile(sess, []byte("{}\n"), 0o644); err != nil {
@@ -108,6 +122,7 @@ func TestRestartFreshDoesNotReAdoptQuarantined(t *testing.T) {
 
 // Restart on an unknown job is an error, not a silent no-op.
 func TestRestartUnknownJobErrors(t *testing.T) {
+	testEnv(t)
 	s := New()
 	if err := s.Restart("nope"); err == nil {
 		t.Fatal("Restart on unknown job returned nil")

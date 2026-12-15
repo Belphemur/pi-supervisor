@@ -107,18 +107,19 @@ func TestRoundCapStopsJob(t *testing.T) {
 }
 
 // Marker + final report present in the run log ends the job as done.
+//
+// ADR-0027: the report must be written DURING the round (WRITE_REPORT makes
+// the pseudo-agent write it), not pre-created before Start — a pre-run file
+// is stale by construction and no longer satisfies reportReady.
 func TestMarkerGateFinishesJob(t *testing.T) {
 	testEnv(t)
 	pi := fakePiPath(t)
 
 	dir := t.TempDir()
 	brief := filepath.Join(dir, "brief.md")
-	// The fake echoes the prompt; the marker rides along in the text.
-	if err := os.WriteFile(brief, []byte("TEST_STREAM MARKER_DONE"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	report := filepath.Join(dir, "report.md")
-	if err := os.WriteFile(report, []byte("done"), 0o644); err != nil {
+	// The fake echoes the prompt; the marker rides along in the text.
+	if err := os.WriteFile(brief, []byte("TEST_STREAM MARKER_DONE WRITE_REPORT="+report), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	j := job.Job{
@@ -143,8 +144,14 @@ func TestMarkerGateFinishesJob(t *testing.T) {
 	if !ok {
 		t.Fatalf("status = %#v, want a job.Status", st)
 	}
-	if !fin.MarkerFound {
-		t.Fatal("MarkerFound false on a done job")
+	// ADR-0027 decision 3: marker_found reports the TRANSCRIPT latch, not
+	// "state == done". This fixture's marker lives only in the run log (the
+	// fake streams it without persisting an assistant record), so the latch is
+	// false and status must say so; the done verdict itself stands via the
+	// gate's runlog surface. The old assertion (true merely because the job
+	// closed) pinned the bug ADR-0027 outlaws.
+	if fin.MarkerFound {
+		t.Fatal("MarkerFound true for a runlog-only marker — it must reflect the transcript latch, not state==done")
 	}
 }
 

@@ -312,7 +312,13 @@ func (r *runner) snapshot() job.Status {
 	}
 	// Truthful mid-round, not just after classification (ADR-0011). Read under
 	// the same lock as every other state field.
-	st.MarkerFound = r.state.State == "done" || r.state.MarkerSeen
+	//
+	// ADR-0027 decision 3: this reports MARKER EVIDENCE only (the sticky
+	// transcript latch). Deriving it from `state == "done"` made every
+	// report-driven close claim a marker the run never emitted — the
+	// progress-rename-migration status said marker_found: true for a job whose
+	// transcript had ZERO assistant text blocks.
+	st.MarkerFound = r.state.MarkerSeen
 	r.mu.Unlock()
 	// Task counts read ON DEMAND with NO lock held: one open-read of the
 	// plugin's current store (owner amendment). Never a ticker, never a
@@ -1458,108 +1464,122 @@ func (s *Supervisor) loop(r *runner, stopCh chan struct{}) {
 		// the job done on its own. The marker is a completion INTENT: when it
 		// appears anywhere but the report never does, the daemon asks for the
 		// report — twice — and then closes fatal rather than burning rounds.
-		startedAt := r.stateSnapshot().StartedAt
-		reportOK := j.FinalReport != "" && reportReady(j.FinalReport, startedAt)
-		switch {
-		case !reviewing && j.Marker != "" && reportOK:
-			// ADR-0012 §4.1: the auto-trigger runs HERE, in the gate's tail —
-			// not "mid-round". There is no live round to fire from: the gate
-			// clears `active` below and Start refuses a done job. So the
-			// handoff is explicit: the build job closes as done, and if an
-			// auto_review stanza is armed against an OPEN PR, the job
-			// transitions done -> reviewing and keeps looping on the SAME
-			// session (never re-LAUNCHing).
-			autoArmed := s.autoReviewHandoff(name, r)
+		//
+		// ADR-0027 decision 1: the build-phase completion gate requires a
+		// CLEAN round. rc != 0 (TIMEOUT rc=1, stdout closed rc=2) is an
+		// aborted round — the agent was cut mid-turn — so it can never close
+		// the job done (neither marker-driven nor report-driven) and must not
+		// arm a report_requested ask either. It falls through to the normal
+		// backoff and resumes the same session next round; the resume prompt
+		// re-derives state from the task board. The review-campaign gate
+		// (s.reviewGate, below) is data-driven and stays OUTSIDE this
+		// precondition. The progress-rename-migration incident closed done
+		// with last_rc=1 after a 1800s timeout because the report-driven arm
+		// had no exit-code precondition at all.
+		if rc == 0 {
+			startedAt := r.stateSnapshot().StartedAt
+			reportOK := j.FinalReport != "" && reportReady(j.FinalReport, startedAt)
+			switch {
+			case !reviewing && j.Marker != "" && reportOK:
+				// ADR-0012 §4.1: the auto-trigger runs HERE, in the gate's tail —
+				// not "mid-round". There is no live round to fire from: the gate
+				// clears `active` below and Start refuses a done job. So the
+				// handoff is explicit: the build job closes as done, and if an
+				// auto_review stanza is armed against an OPEN PR, the job
+				// transitions done -> reviewing and keeps looping on the SAME
+				// session (never re-LAUNCHing).
+				autoArmed := s.autoReviewHandoff(name, r)
 
-			r.mu.Lock()
-			if autoArmed {
-				// reviewing: the campaign owns the loop from here. The build
-				// job's done verdict is preserved on state for the final
-				// report; only the live verdict changes.
-				r.state.State = "reviewing"
-				r.active = true
-				r.review.round = r.state.Round
-			} else {
-				r.state.State, r.active = "done", false
-				// ADR-0025 §4.1: this is one of the loop's direct terminal
-				// writes — stamp the run's end for the janitor's age anchor.
-				r.state.EndedAt = time.Now().UTC().Format(time.RFC3339)
-				// Done AND inactive: the only point the post-completion
-				// re-check can actually run (ADR-0012 follow-up). Started as a
-				// goroutine AFTER the lock is released below, since
-				// recheckThreads takes r.mu itself.
-				closedJob = true
-			}
-			r.mu.Unlock()
-			r.persistState()
-			if closedJob {
-				go s.recheckThreads(name)
-			}
-			if markerSeen {
-				s.logf(name, "round %d: marker %q detected in session transcript — done", round, j.Marker)
-			} else {
-				s.logf(name, "round %d: final report %s complete — done (ADR-0020)", round, j.FinalReport)
-			}
-			if autoArmed {
-				// Emit `reviewing`, NOT `done`. `done` is a TERMINAL event
-				// (events.Event.Terminal), so a `watch` client would print
-				// "THE RUN IS OVER", exit 0, and stop listening while the
-				// campaign is still running. The build verdict is preserved
-				// on state for the final report; the LIVE verdict is the
-				// campaign's.
-				s.emit(name, "reviewing", round, 0, dur, "",
-					"completion gate closed (marker=%t, report=%s) — build job done, entering the review campaign (ADR-0012 §4.1, ADR-0020)",
-					markerSeen, j.FinalReport)
-				r.closeSessWatch() // terminal from the loop's perspective; reap the watcher
-				return
-			}
-			// The answering model rides the terminal event (ADR-0021
-			// decision 4, qodo PR#11 finding 4): a watcher receiving done
-			// must be able to name what produced the run without a second
-			// status call.
-			mm := r.stateSnapshot()
-			modelNote := ""
-			if mm.CurrentModel != "" {
-				modelNote = " model=" + mm.CurrentModel
-				if mm.TotalTokens > 0 {
-					modelNote += fmt.Sprintf(" usage=%d tokens/$%.4f", mm.TotalTokens, mm.TotalCostTotal)
+				r.mu.Lock()
+				if autoArmed {
+					// reviewing: the campaign owns the loop from here. The build
+					// job's done verdict is preserved on state for the final
+					// report; only the live verdict changes.
+					r.state.State = "reviewing"
+					r.active = true
+					r.review.round = r.state.Round
+				} else {
+					r.state.State, r.active = "done", false
+					// ADR-0025 §4.1: this is one of the loop's direct terminal
+					// writes — stamp the run's end for the janitor's age anchor.
+					r.state.EndedAt = time.Now().UTC().Format(time.RFC3339)
+					// Done AND inactive: the only point the post-completion
+					// re-check can actually run (ADR-0012 follow-up). Started as a
+					// goroutine AFTER the lock is released below, since
+					// recheckThreads takes r.mu itself.
+					closedJob = true
 				}
-				if len(mm.ModelsUsed) > 1 {
-					modelNote += " (models used this run: " + strings.Join(mm.ModelsUsed, ", ") + ")"
+				r.mu.Unlock()
+				r.persistState()
+				if closedJob {
+					go s.recheckThreads(name)
 				}
-			}
-			if markerSeen {
-				s.emit(name, "done", round, 0, dur, "",
-					"marker %q detected in session transcript — run is over%s", j.Marker, modelNote)
-			} else {
-				s.emit(name, "done", round, 0, dur, "",
-					"final report %s complete — run is over (ADR-0020)%s", j.FinalReport, modelNote)
-			}
-			r.closeSessWatch() // terminal: reap the watcher (a run-log-only marker may never have pinned a transcript)
-			return
-		case !reviewing && j.Marker != "" && j.FinalReport != "" && s.markerAnywhere(r, markerSeen):
-			// The agent signaled completion on SOME surface — assistant text,
-			// a thinking block, a toolCall argument, the report file itself —
-			// but the report never appeared. Ask for it, twice at most
-			// (ADR-0020): a third ask just burns rounds, and the fatal names
-			// the missing artifact so the remedy is a copy-paste.
-			r.mu.Lock()
-			asked := r.state.ReportSteers
-			r.mu.Unlock()
-			if asked >= reportSteerMax {
-				msg := fmt.Sprintf("final report %s still missing after %d report requests — the agent keeps signaling completion without writing it", j.FinalReport, asked)
-				r.finish("fatal", msg)
-				s.logf(name, "FATAL: %s", msg)
-				s.emit(name, "fatal", round, 0, 0, "", "%s", msg)
+				if markerSeen {
+					s.logf(name, "round %d: marker %q detected in session transcript — done", round, j.Marker)
+				} else {
+					s.logf(name, "round %d: final report %s complete — done (ADR-0020)", round, j.FinalReport)
+				}
+				if autoArmed {
+					// Emit `reviewing`, NOT `done`. `done` is a TERMINAL event
+					// (events.Event.Terminal), so a `watch` client would print
+					// "THE RUN IS OVER", exit 0, and stop listening while the
+					// campaign is still running. The build verdict is preserved
+					// on state for the final report; the LIVE verdict is the
+					// campaign's.
+					s.emit(name, "reviewing", round, 0, dur, "",
+						"completion gate closed (marker=%t, report=%s) — build job done, entering the review campaign (ADR-0012 §4.1, ADR-0020)",
+						markerSeen, j.FinalReport)
+					r.closeSessWatch() // terminal from the loop's perspective; reap the watcher
+					return
+				}
+				// The answering model rides the terminal event (ADR-0021
+				// decision 4, qodo PR#11 finding 4): a watcher receiving done
+				// must be able to name what produced the run without a second
+				// status call.
+				mm := r.stateSnapshot()
+				modelNote := ""
+				if mm.CurrentModel != "" {
+					modelNote = " model=" + mm.CurrentModel
+					if mm.TotalTokens > 0 {
+						modelNote += fmt.Sprintf(" usage=%d tokens/$%.4f", mm.TotalTokens, mm.TotalCostTotal)
+					}
+					if len(mm.ModelsUsed) > 1 {
+						modelNote += " (models used this run: " + strings.Join(mm.ModelsUsed, ", ") + ")"
+					}
+				}
+				if markerSeen {
+					s.emit(name, "done", round, 0, dur, "",
+						"marker %q detected in session transcript — run is over%s", j.Marker, modelNote)
+				} else {
+					s.emit(name, "done", round, 0, dur, "",
+						"final report %s complete — run is over (ADR-0020)%s", j.FinalReport, modelNote)
+				}
+				r.closeSessWatch() // terminal: reap the watcher (a run-log-only marker may never have pinned a transcript)
 				return
+			case !reviewing && j.Marker != "" && j.FinalReport != "" && s.markerAnywhere(r, markerSeen):
+				// The agent signaled completion on SOME surface — assistant text,
+				// a thinking block, a toolCall argument, the report file itself —
+				// but the report never appeared. Ask for it, twice at most
+				// (ADR-0020): a third ask just burns rounds, and the fatal names
+				// the missing artifact so the remedy is a copy-paste.
+				r.mu.Lock()
+				asked := r.state.ReportSteers
+				r.mu.Unlock()
+				if asked >= reportSteerMax {
+					msg := fmt.Sprintf("final report %s still missing after %d report requests — the agent keeps signaling completion without writing it", j.FinalReport, asked)
+					r.finish("fatal", msg)
+					s.logf(name, "FATAL: %s", msg)
+					s.emit(name, "fatal", round, 0, 0, "", "%s", msg)
+					return
+				}
+				r.mu.Lock()
+				r.pendingReportSteer = true
+				r.mu.Unlock()
+				s.logf(name, "round %d: completion signal without report %s — report request #%d armed", round, j.FinalReport, asked+1)
+				s.emit(name, "report_requested", round, 0, 0, "",
+					"completion marker seen but final report %s missing — steering the agent to write it (request #%d; fatal after %d unanswered)",
+					j.FinalReport, asked+1, reportSteerMax)
 			}
-			r.mu.Lock()
-			r.pendingReportSteer = true
-			r.mu.Unlock()
-			s.logf(name, "round %d: completion signal without report %s — report request #%d armed", round, j.FinalReport, asked+1)
-			s.emit(name, "report_requested", round, 0, 0, "",
-				"completion marker seen but final report %s missing — steering the agent to write it (request #%d; fatal after %d unanswered)",
-				j.FinalReport, asked+1, reportSteerMax)
 		}
 
 		// A CI-stall cap intervention may have closed the run mid-round
@@ -1719,17 +1739,19 @@ func (s *Supervisor) markerAnywhere(r *runner, markerSeen bool) bool {
 	return srf.Thinking > 0 || srf.ToolArgs > 0
 }
 
-// reportReady (ADR-0020) reports whether the final report exists and was
-// written during THIS run. The mtime floor keeps a report left behind by a
-// previous run from closing a fresh restart done before a single round runs;
-// Restart clears StartedAt so the floor moves with the new run, and
-// restart --fresh additionally quarantines the old report outright.
+// reportReady (ADR-0020, tightened by ADR-0027 decision 2) reports whether
+// the final report exists and was written during THIS run: mtime >= the
+// run's StartedAt floor, with NO slack.
 //
-// The floor carries ONE minute of slack on purpose: the sanctioned operator
-// recovery for a fatal-with-finished-work is to re-derive the gates, write
-// the report, then Start — the report lands seconds BEFORE the new StartedAt
-// and must still count (mealime-scroll, 2026-10-08). A stale report cannot
-// ride that slack, because Restart --fresh moves it out of the way first.
+// The one-minute slack this used to carry was justified as the operator
+// recovery flow ("write the report, then Start" — mealime-scroll,
+// 2026-10-08), but that flow never needed it: Start only stamps StartedAt
+// when it is empty, so starting a fatal job preserves the OLD floor and a
+// recovery report written later is already newer; and `restart --fresh`
+// clears StartedAt AND quarantines the existing report. The slack therefore
+// only admitted a pre-run placeholder — exactly how progress-rename-migration
+// closed done on a 94-byte stub written 5s before Start. Any pre-run
+// placeholder is now stale by construction.
 func reportReady(path, startedAtRFC string) bool {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -1742,7 +1764,7 @@ func reportReady(path, startedAtRFC string) bool {
 	if err != nil {
 		return true
 	}
-	return !fi.ModTime().Before(t.Add(-time.Minute))
+	return !fi.ModTime().Before(t)
 }
 
 // markerSurfaceDiag names where the marker lives when no assistant text block
