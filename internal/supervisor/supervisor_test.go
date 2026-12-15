@@ -144,8 +144,14 @@ func TestMarkerGateFinishesJob(t *testing.T) {
 	if !ok {
 		t.Fatalf("status = %#v, want a job.Status", st)
 	}
-	if !fin.MarkerFound {
-		t.Fatal("MarkerFound false on a done job")
+	// ADR-0027 decision 3: marker_found reports the TRANSCRIPT latch, not
+	// "state == done". This fixture's marker lives only in the run log (the
+	// fake streams it without persisting an assistant record), so the latch is
+	// false and status must say so; the done verdict itself stands via the
+	// gate's runlog surface. The old assertion (true merely because the job
+	// closed) pinned the bug ADR-0027 outlaws.
+	if fin.MarkerFound {
+		t.Fatal("MarkerFound true for a runlog-only marker — it must reflect the transcript latch, not state==done")
 	}
 }
 

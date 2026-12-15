@@ -510,6 +510,14 @@ func TestWatchFooterPerEventKind(t *testing.T) {
 		{"backoff", map[string]any{"job": "j", "event": "backoff", "info": "sleeping 15s"},
 			[]string{"Idle — sleeping 15s", "no action needed"}},
 		{"done", map[string]any{"job": "j", "event": "done"}, []string{"THE RUN IS OVER", "No re-arm"}},
+		// ADR-0027 decision 3: the footer names the completion reason the
+		// daemon carries on the event instead of claiming a marker.
+		{"done-marker", map[string]any{"job": "j", "event": "done",
+			"info": "marker \"X_DONE\" detected in session transcript — run is over"},
+			[]string{"reached its marker"}},
+		{"done-report", map[string]any{"job": "j", "event": "done",
+			"info": "final report /tmp/r.md complete — run is over (ADR-0020)"},
+			[]string{"closed on its final report", "No re-arm"}},
 		{"fatal", map[string]any{"job": "j", "event": "fatal", "info": "3 instant exits"},
 			[]string{"RUN HALTED", "3 instant exits", "pi-supervisor start j"}},
 		{"stopped", map[string]any{"job": "j", "event": "stopped", "round": 4.0, "info": "operator stop"},

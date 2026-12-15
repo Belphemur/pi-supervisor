@@ -312,7 +312,13 @@ func (r *runner) snapshot() job.Status {
 	}
 	// Truthful mid-round, not just after classification (ADR-0011). Read under
 	// the same lock as every other state field.
-	st.MarkerFound = r.state.State == "done" || r.state.MarkerSeen
+	//
+	// ADR-0027 decision 3: this reports MARKER EVIDENCE only (the sticky
+	// transcript latch). Deriving it from `state == "done"` made every
+	// report-driven close claim a marker the run never emitted — the
+	// progress-rename-migration status said marker_found: true for a job whose
+	// transcript had ZERO assistant text blocks.
+	st.MarkerFound = r.state.MarkerSeen
 	r.mu.Unlock()
 	// Task counts read ON DEMAND with NO lock held: one open-read of the
 	// plugin's current store (owner amendment). Never a ticker, never a
