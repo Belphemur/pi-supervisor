@@ -50,11 +50,9 @@ func TestStartRefusesFinishedJob(t *testing.T) {
 	pi := fakePiPath(t)
 	dir := t.TempDir()
 	report := filepath.Join(dir, "final.md")
-	if err := os.WriteFile(report, []byte("done"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	brief := filepath.Join(dir, "brief.md")
-	if err := os.WriteFile(brief, []byte("TEST_STREAM MARKER_ALL_DONE"), 0o644); err != nil {
+	// ADR-0027: the report is written during the round by the pseudo-agent.
+	if err := os.WriteFile(brief, []byte("TEST_STREAM MARKER_ALL_DONE WRITE_REPORT="+report), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	j := job.Job{

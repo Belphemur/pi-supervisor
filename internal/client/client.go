@@ -510,7 +510,15 @@ func (s *stream) handleFrame(line []byte) bool {
 		// (the abort-drain handshake: the held interrupt prompt starts a
 		// fresh run that must not be cut off by this frame) or a held
 		// steer is still waiting for its delivery window.
-		if e.Aborted || s.holdEnd || s.drain {
+		//
+		// holdEnd/drain are written by the controlReader goroutine
+		// (forwardable/releaseDrain) under s.mu; reading them here without
+		// the lock is a data race the -race gate catches (the report steer
+		// writes an abort frame, so a report-requested round exercises it).
+		s.mu.Lock()
+		aborted := e.Aborted || s.holdEnd || s.drain
+		s.mu.Unlock()
+		if aborted {
 			return true
 		}
 		return false

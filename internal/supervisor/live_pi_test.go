@@ -71,9 +71,6 @@ func TestLiveRealPiDetectsMarker(t *testing.T) {
 	}
 	wt := t.TempDir()
 	report := filepath.Join(wt, "final_report.md")
-	if err := os.WriteFile(report, []byte("live validation report\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	j := job.Job{
 		Name: "adr0011-live-verify", Brief: brief, Cont: brief,
@@ -89,6 +86,12 @@ func TestLiveRealPiDetectsMarker(t *testing.T) {
 
 	s := newTestSupervisor(t)
 	if err := s.Start("adr0011-live-verify"); err != nil {
+		t.Fatal(err)
+	}
+	// ADR-0027: the report must be written during THIS run. The test stands in
+	// for the agent here (real pi is not asked to write it); writing after
+	// Start puts it at or above the StartedAt floor.
+	if err := os.WriteFile(report, []byte("live validation report\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

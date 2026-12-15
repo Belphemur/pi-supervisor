@@ -140,6 +140,11 @@ func TestThreadReminderSteersLiveSession(t *testing.T) {
 	})
 
 	s := New()
+	// Join the loop goroutine before reminderCadence's cleanup restores the
+	// package-level clocks: Stop() returns before the round unwinds, and a
+	// watcher goroutine still starting would read the cadence vars while the
+	// cleanup writes them (pre-existing -race flake, surfaced by the gate).
+	t.Cleanup(s.Shutdown)
 	if err := s.LoadJobs(); err != nil {
 		t.Fatal(err)
 	}
@@ -189,6 +194,8 @@ func TestThreadReminderSkipsAnsweredInRound(t *testing.T) {
 	})
 
 	s := New()
+	// Same join-before-cadence-restore requirement as the steer test above.
+	t.Cleanup(s.Shutdown)
 	if err := s.LoadJobs(); err != nil {
 		t.Fatal(err)
 	}

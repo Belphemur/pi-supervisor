@@ -69,7 +69,9 @@ func TestReplayPositionRestoreReportDrivenDone(t *testing.T) {
 
 	report := filepath.Join(t.TempDir(), "final_report.md")
 	brief := filepath.Join(t.TempDir(), "cont.txt")
-	if err := os.WriteFile(brief, []byte("TEST_REPLAY"), 0o644); err != nil {
+	// ADR-0027: the pseudo-agent writes the report DURING the round; a
+	// pre-Start file would be stale by construction.
+	if err := os.WriteFile(brief, []byte("TEST_REPLAY WRITE_REPORT="+report), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	j := job.Job{
@@ -79,12 +81,6 @@ func TestReplayPositionRestoreReportDrivenDone(t *testing.T) {
 		SessionPath: sess, Cont: brief,
 	}
 	writeJob(t, j)
-
-	// The report the agent "wrote", ending in the marker exactly like the
-	// real one did. Fresh mtime: reportReady's StartedAt floor must accept it.
-	if err := os.WriteFile(report, []byte("# Report\n\nAll gates green.\n\nTTF_POSITION_RESTORE_DONE\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	s := newTestSupervisor(t)
 	ch, cancel, _ := s.Watch("replaydone")
@@ -245,8 +241,11 @@ func TestReplayPositionRestoreFatalIsAskFatalNotCapFatal(t *testing.T) {
 		return err == nil && st.State == "fatal"
 	})
 	st, _ := job.LoadState("replaynotcap")
-	if st.Round > reportSteerMax+1 {
-		t.Errorf("job ran %d rounds before fatal — the ask path must close it at ask %d + 1, not loop to the cap",
+	// ADR-0027: an aborted round (rc != 0) cannot arm the report ask, so the
+	// ask path may need ONE extra round before its fatal. It must still close
+	// below the MaxRounds cap (5) — that is what this test is about.
+	if st.Round > reportSteerMax+2 {
+		t.Errorf("job ran %d rounds before fatal — the ask path must close it at ask %d + 1 (plus at most one aborted round), not loop to the cap",
 			st.Round, reportSteerMax)
 	}
 	if strings.Contains(st.LastDiag, "round cap") {
